@@ -5,6 +5,9 @@ No LAW_API_OC is needed. --check performs RSS-only connectivity tests (no AI cha
 Standard library only. Fail closed on uncertain provenance or missing publication date.
 """
 import argparse
+import concurrent.futures
+import socket
+import time
 import datetime as dt
 import email.utils
 import hashlib
@@ -274,14 +277,57 @@ def canonical(url):
     p = urllib.parse.urlsplit(url)
     return urllib.parse.urlunsplit(('https', (p.hostname or '').lower(), p.path.rstrip('/'), p.query, ''))
 
+# Keep RSS retries bounded and parallel; failure of one government server must
+# not block all other feeds. Never retry invalid content or unknown client errors.
+RSS_TIMEOUT_SECONDS = 12
+RSS_ATTEMPTS = 3
+RSS_RETRYABLE_HTTP = {408, 425, 429, 500, 502, 503, 504}
+
 def fetch(url, max_bytes=2_000_000):
-    req = urllib.request.Request(url, headers={'User-Agent':'AccountingBriefingRSS/1.0',
-                                              'Accept':'application/rss+xml,application/atom+xml,application/xml,text/xml,*/*'})
-    with urllib.request.urlopen(req, timeout=22) as resp:
-        data = resp.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise RuntimeError('RSS response size exceeded limit')
-    return data
+    req = urllib.request.Request(url, headers={
+        'User-Agent': 'AccountingBriefingRSS/1.0',
+        'Accept': 'application/rss+xml,application/atom+xml,application/xml,text/xml,*/*',
+    })
+    for attempt in range(1, RSS_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=RSS_TIMEOUT_SECONDS) as resp:
+                data = resp.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise RuntimeError('RSS response size exceeded limit')
+            if attempt > 1:
+                print(f'RSS_RETRY_RECOVERED: host={urllib.parse.urlsplit(url).hostname}, '
+                      f'attempt={attempt}/{RSS_ATTEMPTS}', flush=True)
+            return data
+        except urllib.error.HTTPError as exc:
+            retryable = exc.code in RSS_RETRYABLE_HTTP
+            explanation = f'HTTP {exc.code}'
+            if not retryable or attempt == RSS_ATTEMPTS:
+                raise
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError) as exc:
+            explanation = f'{type(exc).__name__}: {str(exc)[:100]}'
+            if attempt == RSS_ATTEMPTS:
+                raise
+        print(f'RSS_RETRY: host={urllib.parse.urlsplit(url).hostname}, '
+              f'attempt={attempt}/{RSS_ATTEMPTS}, reason={explanation}', flush=True)
+        time.sleep(attempt)  # 1 then 2 seconds; bounded delay
+    raise RuntimeError('RSS retries exhausted')
+
+def collect_rss_feeds():
+    """Run all RSS network requests in parallel to avoid serial timeouts.
+
+    Returns per-feed result in FEEDS insertion order; exceptions are kept as
+    values so the caller can log each failed source without dropping others.
+    """
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(FEEDS)) as pool:
+        pending = {label: pool.submit(rss_rows, label, url)
+                   for label, url in FEEDS.items()}
+        results = {}
+        for label, future in pending.items():
+            try:
+                results[label] = future.result()
+            except Exception as exc:
+                results[label] = exc
+    return results
 
 def parse_date(value):
     v = clean(value)
@@ -421,7 +467,7 @@ JSON만 출력: {{"items":[{{"title":"...","date":"YYYY-MM-DD","url":"https://..
     print(f'TAX_WEB {label}: ' + ', '.join(f'{k}={v}' for k,v in stat.items()),flush=True)
     return rows
 
-def search_nts(start,end):
+def search_nts(start,end,return_status=False):
     collected=[];success=0
     for label,domains,topics in SEARCH_PROFILES:
         try:
@@ -431,7 +477,7 @@ def search_nts(start,end):
             print(f'TAX_WEB_WARNING {label}: {type(exc).__name__}: {str(exc)[:160]}',flush=True)
     print(f'TAX_WEB_SUMMARY: search_profiles={success}/{len(SEARCH_PROFILES)}, '
           f'verified_rows={len(collected)}, unique_urls={len({r["id"] for r in collected})}',flush=True)
-    return collected
+    return (collected, success) if return_status else collected
 
 def _review_items(payload, expected_ids):
     '''Normalize common AI JSON shapes without assuming article identity.
@@ -561,41 +607,54 @@ def main():
     if (end-start).days>7:start=end-dt.timedelta(days=7)
     if args.check:
         ok=0
-        for label,url in FEEDS.items():
-            try:
-                n,valid=rss_rows(label,url)
-                print(f'RSS_OK {label}: entries={n}, valid_dated_links={len(valid)}',flush=True)
-                ok+=1
-            except Exception as exc:
-                print(f'RSS_FAILED {label}: {type(exc).__name__}: {str(exc)[:120]}',flush=True)
-        print(f'CHECK_SUMMARY: RSS sources reachable {ok}/{len(FEEDS)}. No OpenAI charge, no publication.',flush=True)
-        if not ok:raise RuntimeError('No official RSS feed was reachable')
+        for label, result in collect_rss_feeds().items():
+            if isinstance(result, Exception):
+                print(f'RSS_FAILED {label}: {type(result).__name__}: {str(result)[:120]}', flush=True)
+            else:
+                n, valid = result
+                print(f'RSS_OK {label}: entries={n}, valid_dated_links={len(valid)}', flush=True)
+                ok += 1
+        print(f'CHECK_SUMMARY: RSS sources reachable {ok}/{len(FEEDS)}. '
+              'No OpenAI charge, no publication.', flush=True)
+        if not ok:
+            raise RuntimeError('No official RSS feed was reachable after retries')
         return
     if start>end:
         print('NO_NEW_WINDOW: nothing due to collect',flush=True);return
     if (ROOT/f'briefings/tax-{today.isoformat()}.html').exists():
         print('ALREADY_PUBLISHED: a tax briefing exists for today',flush=True);return
     collected=[];successful=0;rss_total=0;rss_dated=0;rss_in_window=0;rss_filtered=0
-    for label,url in FEEDS.items():
-        try:
-            n,rows=rss_rows(label,url)
-            successful+=1
-            dated=[x for x in rows if start.isoformat()<=x['date']<=end.isoformat()]
-            selected=[x for x in dated if preliminary_candidate(x)]
-            rss_total+=n;rss_dated+=len(rows);rss_in_window+=len(dated);rss_filtered+=len(selected)
-            collected+=selected
-            print(f'RSS {label}: entries={n}, valid_dated_links={len(rows)}, '
-                  f'in_window={len(dated)}, promotion_passed={len(selected)}',flush=True)
-        except Exception as exc:
-            print(f'RSS_WARNING {label}: {type(exc).__name__}: {str(exc)[:110]}',flush=True)
+    for label, result in collect_rss_feeds().items():
+        if isinstance(result, Exception):
+            print(f'RSS_WARNING {label}: {type(result).__name__}: {str(result)[:140]}', flush=True)
+            continue
+        n,rows=result
+        successful+=1
+        dated=[x for x in rows if start.isoformat()<=x['date']<=end.isoformat()]
+        selected=[x for x in dated if preliminary_candidate(x)]
+        rss_total+=n;rss_dated+=len(rows);rss_in_window+=len(dated);rss_filtered+=len(selected)
+        collected+=selected
+        print(f'RSS {label}: entries={n}, valid_dated_links={len(rows)}, '
+              f'in_window={len(dated)}, promotion_passed={len(selected)}', flush=True)
     print(f'TAX_RSS_SUMMARY: sources_ok={successful}/{len(FEEDS)}, entries={rss_total}, '
-          f'dated_links={rss_dated}, in_window={rss_in_window}, promotion_passed={rss_filtered}',flush=True)
-    if successful==0:raise RuntimeError('No official RSS feed was available; no report created')
-    # Web-search is a complement, not an exhaustive substitute for official structured sources.
-    try:
-        collected+=search_nts(start.isoformat(),end.isoformat())
-    except Exception as exc:
-        print(f'NTS_SEARCH_WARNING: {type(exc).__name__}: {str(exc)[:100]}',flush=True)
+          f'dated_links={rss_dated}, in_window={rss_in_window}, '
+          f'promotion_passed={rss_filtered}',flush=True)
+    if successful == 0:
+        print('TAX_FALLBACK: all RSS feeds failed after retries; starting independent '
+              'official web search and source/date verification', flush=True)
+    else:
+        print(f'TAX_FALLBACK: {successful}/{len(FEEDS)} RSS sources available; '
+              'official web search will complement RSS', flush=True)
+    # Search runs even when all RSS servers are unreachable. The search profile
+    # verifies original official domains, publication dates and live URLs.
+    web_rows, search_success = search_nts(start.isoformat(), end.isoformat(), return_status=True)
+    collected.extend(web_rows)
+    if successful == 0:
+        print(f'TAX_FALLBACK_RESULT: verified_web_rows={len(web_rows)}, '
+              f'search_profiles_ok={search_success}/{len(SEARCH_PROFILES)}', flush=True)
+        if not web_rows:
+            raise RuntimeError('All official RSS feeds failed and fallback search confirmed '
+                               'no dated official material; source outage, no report published')
     unique={x['id']:x for x in collected}
     seen=get_existing()
     new=[x for k,x in unique.items() if k not in seen]
