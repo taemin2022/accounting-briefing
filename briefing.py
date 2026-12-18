@@ -13,6 +13,10 @@ import sys
 import urllib.error
 import urllib.request
 import urllib.parse
+import time
+import email.utils
+import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 from zoneinfo import ZoneInfo
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -123,63 +127,191 @@ def request_ai(kind, start, end, extra_instructions=None):
 
 
 
-def request_ifrs_with_agency_fallback(start, end):
-    """Search official channels in two rounds, then verify URLs in save().
+# Sources verified against the official institutions' published webpages.
+IFRS_FSC_FEEDS = {
+    '금융위원회 보도자료': 'https://www.fsc.go.kr/about/fsc_bbs_rss/?fid=0111',
+    '금융위원회 보도설명자료': 'https://www.fsc.go.kr/about/fsc_bbs_rss/?fid=0112',
+}
+IFRS_KASB_BOARD = 'https://www.kasb.or.kr/front/board/comm020List.do'
+IFRS_KASB_DETAIL = 'https://www.kasb.or.kr/front/board/comm020View.do?seq={seq}'
+IFRS_RELEVANCE = re.compile(
+    r'회계|감사|재무제표|재무보고|공시|감리|증선위|내부통제|내부회계|K-?IFRS|IASB|IFRS|'
+    r'기업회계기준|질의회신|손상|수익인식|원가|연결|자산|감사인|외부감사|분식', re.I)
 
-    Primary round checks multiple agencies. If zero candidates, separate agency
-    checks reduce empty results caused by one oversized/ambiguous search task.
-    All rounds retain strict date/source validation; no invented articles.
+
+def ifrs_fetch(url, tries=2, timeout=9):
+    """Best-effort official fetch. Never treats a failed fetch as 'no news'."""
+    for attempt in range(1, tries + 1):
+        try:
+            req = urllib.request.Request(url, headers={
+                'User-Agent': 'Mozilla/5.0 (compatible; AccountingBriefing/1.0)',
+                'Accept': 'application/xml, application/rss+xml, text/html, */*'})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = resp.read(1_500_000)
+                charset = resp.headers.get_content_charset() or 'utf-8'
+                return data.decode(charset, errors='replace')
+        except (OSError, ValueError, UnicodeError) as e:
+            print(f'IFRS_DIRECT_RETRY: {urllib.parse.urlsplit(url).hostname} attempt={attempt}/{tries} error={type(e).__name__}', flush=True)
+            if attempt < tries:
+                time.sleep(1)
+    return None
+
+
+def ifrs_rss_date(value):
+    value = (value or '').strip()
+    try:
+        if len(value) >= 10 and re.match(r'^\d{4}-\d\d-\d\d', value):
+            return dt.date.fromisoformat(value[:10]).isoformat()
+        parsed = email.utils.parsedate_to_datetime(value)
+        if parsed:
+            return parsed.astimezone(TZ).date().isoformat() if parsed.tzinfo else parsed.date().isoformat()
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
+
+
+def ifrs_rss_candidates(xml_text, start, end):
+    """RSS entries with a verifiable publication date and original HTTPS link."""
+    root = ET.fromstring(xml_text)
+    out = []
+    for node in root.findall('.//item'):
+        title = (node.findtext('title') or '').strip()
+        url = (node.findtext('link') or '').strip()
+        date = ifrs_rss_date(node.findtext('pubDate') or node.findtext('date'))
+        if not (date and start <= date <= end and IFRS_RELEVANCE.search(title)):
+            continue
+        host = (urllib.parse.urlsplit(url).hostname or '').lower()
+        if url.startswith('https://') and host in ('fsc.go.kr','www.fsc.go.kr'):
+            out.append({'title': title, 'date': date, 'url': url, 'source': '금융위원회'})
+    return out
+
+
+class IFRSPlainText(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+def ifrs_plain(markup):
+    parser = IFRSPlainText()
+    parser.feed(markup)
+    return ' '.join(' '.join(parser.parts).split())
+
+
+def ifrs_kasb_candidates(markup, start, end, fetcher=ifrs_fetch):
+    """Only accept KASB press releases after checking each detail page's own date."""
+    out = []
+    for row in re.findall(r'<tr\b[^>]*>(.*?)</tr>', markup, re.I | re.S)[:35]:
+        plain = ifrs_plain(row)
+        date_match = re.search(r'(?<!\d)(20\d\d-\d\d-\d\d)(?!\d)', plain)
+        seq_match = re.match(r'\s*(\d{2,6})\b', plain)
+        if not (date_match and seq_match and start <= date_match.group(1) <= end):
+            continue
+        if not IFRS_RELEVANCE.search(plain):
+            continue
+        url = IFRS_KASB_DETAIL.format(seq=seq_match.group(1))
+        detail = fetcher(url)
+        if not detail:
+            continue
+        detail_text = ifrs_plain(detail)
+        # Confirm the same date in the actual official detail page.
+        if not re.search(r'등록일\s*[:|]?\s*' + re.escape(date_match.group(1)), detail_text):
+            continue
+        title_match = re.search(r'\[(?:보도자료|보도참고자료)\][^\n]{5,150}', plain)
+        title = title_match.group(0).split('다운로드')[0].strip() if title_match else plain[:130]
+        out.append({'title': title[:150], 'date': date_match.group(1), 'url': url,
+                    'source': '한국회계기준원'})
+    return out
+
+
+def ifrs_official_candidates(start, end):
+    """Inspect actual official listings before asking web-search AI for context."""
+    out, ok = [], 0
+    for label, url in IFRS_FSC_FEEDS.items():
+        body = ifrs_fetch(url)
+        if body is None:
+            print(f'IFRS_DIRECT: {label} unavailable', flush=True)
+            continue
+        try:
+            entries = ifrs_rss_candidates(body, start, end)
+        except ET.ParseError:
+            print(f'IFRS_DIRECT: {label} invalid RSS payload', flush=True)
+            continue
+        ok += 1
+        out.extend(entries)
+        print(f'IFRS_DIRECT: {label} reachable, candidates={len(entries)}', flush=True)
+    board = ifrs_fetch(IFRS_KASB_BOARD)
+    if board is not None:
+        ok += 1
+        entries = ifrs_kasb_candidates(board, start, end)
+        out.extend(entries)
+        print(f'IFRS_DIRECT: 한국회계기준원 reachable, verified_details={len(entries)}', flush=True)
+    else:
+        print('IFRS_DIRECT: 한국회계기준원 unavailable', flush=True)
+    uniq = {normalize_url(row['url']): row for row in out}
+    print(f'IFRS_DIRECT_SUMMARY: sources_ok={ok}/3, dated_relevant={len(uniq)}', flush=True)
+    return list(uniq.values()), ok
+
+
+def request_ifrs_with_agency_fallback(start, end):
+    """Official direct listing first; AI agency searches remain a strict fallback.
+
+    Direct-source URLs are independently verified before being accepted as cited.
+    Nothing is published unless check_url also confirms reachability.
     """
-    print('IFRS_SEARCH: primary official-agency scan', flush=True)
+    direct, reachable_count = ifrs_official_candidates(start, end)
+    if direct:
+        # Model must work from explicit original documents. Do not invent dates.
+        supplied = '\n'.join(f'- {row["date"]} | {row["source"]} | {row["title"]} | {row["url"]}' for row in direct[:15])
+        prompt = (
+            instructions('ifrs', start, end) +
+            '\n다음은 공식기관 목록/RSS에서 직접 확인된 신규 발표 후보입니다. '
+            '각 URL의 실제 원문을 웹 검색으로 확인하고 업무 관련성이 확인된 항목만 포함하세요. '
+            '아래 제공된 URL이 아닌 다른 주소를 해당 후보의 원문으로 대체하지 마세요. '
+            '목록의 날짜는 RSS/기관 게시물 표시일로서, 상세 원문의 실제 발표일과 다를 수 있습니다. '
+            '본문 확인 없이 기준서 번호·시행일·적용대상을 추측하지 마세요.\n' + supplied)
+        print(f'IFRS_DIRECT_REVIEW: {len(direct)} official dated candidate(s) forwarded to AI', flush=True)
+        result = request_ai('ifrs', start, end, extra_instructions=prompt)
+        # Direct candidate URLs are *not* automatically accepted if their article
+        # cannot be reached during final validation; this only supplies citation provenance.
+        result['_cited_urls'].update(row['url'] for row in direct)
+        if result.get('items'):
+            print(f'IFRS_DIRECT_REVIEW: AI returned {len(result["items"])} candidate(s)', flush=True)
+            return result
+    print('IFRS_SEARCH: starting independent official-agency web searches', flush=True)
     first = request_ai('ifrs', start, end)
     if first.get('items'):
         print(f'IFRS_SEARCH: primary returned {len(first["items"])} candidate(s)', flush=True)
+        if direct:
+            first['_cited_urls'].update(row['url'] for row in direct)
         return first
     print('IFRS_SEARCH: primary returned 0; running 2 targeted official-agency rescans', flush=True)
-
     agency_queries = [
-        ('KASB_FSC_FSS',
-         f'한국시간 {start}~{end} 사이에 새로 발표된 공식 자료만 조사하라. '
-         '우선 site:kasb.or.kr 에서 K-IFRS 제·개정, 공개초안, 기준서 해설과 공지 검색. '
-         '별도로 site:fsc.go.kr 및 site:fss.or.kr 에서 내부회계관리제도, 회계감리, '
-         '회계기준 감독, 감사 관련 당일 발표를 검색. 기관별로 여러 번 검색하라.'),
-        ('IFRS_KICPA',
-         f'한국시간 {start}~{end} 사이에 새로 발표된 공식 자료만 조사하라. '
-         'site:ifrs.org 의 IASB/IFRS Foundation IFRS 회계기준 새 발표, '
-         'site:kicpa.or.kr 의 공인회계사회 공식 내부회계/외감 자료를 각각 검색하라. '
-         '국내 기업회계에 직접 영향 있는 새 발표만 포함한다.'),
+        ('KASB_FSC_FSS', 'site:kasb.or.kr 및 site:fsc.go.kr 및 site:fss.or.kr 에서 회계기준 제개정, 증선위, 내부회계관리제도, 회계감리, 회계처리 위반 제재, 질의회신 관련 전일 공식 자료를 각각 검색하라.'),
+        ('IFRS_KICPA', 'site:ifrs.org 및 site:kicpa.or.kr 에서 IFRS 개정, IASB 발표, 외부감사 및 내부회계 공식 보도자료를 기관별로 검색하라.'),
     ]
-    combined=[]
-    urls=set(first.get('_cited_urls',set()))
+    combined, urls = [], set(first.get('_cited_urls', set()))
+    urls.update(row['url'] for row in direct)
     for label, focus in agency_queries:
-        prompt=(focus + '\n' +
-            '발표일은 반드시 공식 원문에서 직접 확인하고 검색 결과의 색인일과 혼동하지 마라. '
-            '대상일이 아니거나 발표일이 불분명한 자료는 반드시 제외한다. '
-            '다른 기관의 발표를 인용한 2차 기사와 일반 해설은 제외한다. '
-            '자료가 확인되지 않을 경우 빈 items 배열을 반환하라. '
-            '반드시 JSON 객체만 출력하라. 스키마: '
-            '{"title":"K-IFRS·내부회계 일일 브리핑","summary":"전체 요약",'
-            '"items":[{"title":"제목","date":"YYYY-MM-DD","summary":"확인된 사실 3~5문장(변경점/시행시기 구분)",'
-            '"implication":"기업 재무보고 및 내부회계 통제 영향, 구체적 점검 조치 3~5문장. 원문이 뒷받침하는 범위만 작성","url":"https://원문"}]}. '
-            '한국어 문장은 모두 정중한 ~습니다/~합니다 문체로 작성하고 URL을 본문에 넣지 마라.')
-        try:
-            result=request_ai('ifrs', start, end, extra_instructions=prompt)
-        except RuntimeError as exc:
-            # Fail closed if the official-source scan cannot be completed.
-            raise RuntimeError(f'IFRS_SEARCH {label} failed; publication aborted: {exc}') from exc
+        prompt = (instructions('ifrs', start, end) + '\n' + focus +
+                  '\n발표일을 공식 원문에서 확인한 해당 기간 자료만 반환하라. 확인되지 않으면 빈 items를 반환하라.')
+        result = request_ai('ifrs', start, end, extra_instructions=prompt)
         print(f'IFRS_SEARCH: {label} returned {len(result["items"])} candidate(s)', flush=True)
         combined.extend(result.get('items', []))
-        urls.update(result.get('_cited_urls',set()))
-    uniq={}
+        urls.update(result.get('_cited_urls', set()))
+    uniq = {}
     for item in combined:
-        if isinstance(item,dict):
-            key=(str(item.get('url','')),str(item.get('date','')))
-            uniq.setdefault(key,item)
+        if isinstance(item, dict):
+            key = (str(item.get('url','')), str(item.get('date','')))
+            uniq.setdefault(key, item)
     print(f'IFRS_SEARCH: total {len(uniq)} unique candidate(s) after targeted rescans', flush=True)
-    return {'title':'K-IFRS·내부회계 일일 브리핑',
-            'summary':('공식기관별 검색에서 확인된 전일 발표 자료를 정리했습니다.' if uniq else
-                       '공식기관별 재검색에서 검증 가능한 전일 신규 자료를 확인하지 못했습니다.'),
-            'items':list(uniq.values()),'_cited_urls':urls}
+    return {'title': 'K-IFRS·내부회계 일일 브리핑',
+            'summary': ('공식기관별 신규 발표를 분석했습니다.' if uniq else
+                        '공식기관 조회 및 검색에서 검증 가능한 전일 신규 자료를 확인하지 못했습니다.'),
+            'items': list(uniq.values()), '_cited_urls': urls}
+
 
 def normalize_url(url):
     parts = urllib.parse.urlsplit(url)
