@@ -9,9 +9,10 @@ permissions:
   contents: write
   actions: write
 
-# Serializes writes with other briefing workflows, without coupling their results.
+# Keep IFRS runs independent of tax/FSS/security runs.
+# Prevent another briefing from cancelling this workflow while it is queued.
 concurrency:
-  group: accounting-briefing-generation
+  group: ifrs-daily-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -37,7 +38,26 @@ jobs:
           git add posts.json briefings/
           if ! git diff --cached --quiet; then
             git commit -m "Publish K-IFRS daily briefing"
-            git push
+            # Other briefings may push concurrently. Rebase and retry transient push races.
+            pushed=false
+            for attempt in 1 2 3 4 5; do
+              if git push origin HEAD:main; then
+                pushed=true
+                break
+              fi
+              echo "PUSH_RETRY: $attempt/5, fetching latest main"
+              git fetch origin main
+              if ! git -c rebase.autoStash=true rebase origin/main; then
+                echo "ERROR: Merge conflict while saving IFRS briefing. Stopping safely."
+                git rebase --abort || true
+                exit 1
+              fi
+              sleep $((attempt * 2))
+            done
+            if [ "$pushed" != "true" ]; then
+              echo "ERROR: Git push failed after 5 attempts"
+              exit 1
+            fi
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
             echo "changed=false" >> "$GITHUB_OUTPUT"
