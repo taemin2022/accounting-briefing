@@ -374,6 +374,110 @@ def rss_rows(source, url):
                                title=title,date=date,url=link,source=source,excerpt=desc[:1300]))
     return len(entries),result
 
+
+# Independent, read-only collection from verified official public bulletin pages.
+# RSS outages do not suppress this collection. Never guess dynamic article URLs.
+DIRECT_BOARDS = (
+    ('국세청 공식 보도자료', 'https://www.nts.go.kr/nts/na/ntt/selectNttList.do?bbsId=1028&mi=2201'),
+    ('국세법령정보시스템 최신 자료', 'https://taxlaw.nts.go.kr/?path=0305'),
+)
+DIRECT_TIMEOUT_SECONDS = 14
+
+class _OfficialBoardParser(__import__('html.parser', fromlist=['HTMLParser']).HTMLParser):
+    """Conservatively extract an HTML table row and its real article anchors."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows=[];self.row=None;self.cell=None;self.anchor=None
+    def handle_starttag(self, tag, attrs):
+        props=dict(attrs)
+        if tag=='tr':
+            self.row={'cells':[], 'anchors':[]}
+        elif self.row is not None and tag in ('td','th'):
+            self.cell=[]
+        elif self.row is not None and tag=='a':
+            self.anchor={'href': props.get('href',''), 'text': []}
+    def handle_data(self, data):
+        if self.cell is not None:self.cell.append(data)
+        if self.anchor is not None:self.anchor['text'].append(data)
+    def handle_endtag(self, tag):
+        if tag=='a' and self.anchor is not None:
+            if self.row is not None:
+                self.row['anchors'].append((self.anchor['href'],clean(' '.join(self.anchor['text']))))
+            self.anchor=None
+        elif tag in ('td','th') and self.cell is not None:
+            if self.row is not None:self.row['cells'].append(clean(' '.join(self.cell)))
+            self.cell=None
+        elif tag=='tr' and self.row is not None:
+            self.rows.append(self.row);self.row=None;self.cell=None;self.anchor=None
+
+def _board_rows(source, board_url, start, end):
+    request=urllib.request.Request(board_url,headers={
+        'User-Agent':'Mozilla/5.0 (compatible; AccountingBriefing/1.0)',
+        'Accept':'text/html,application/xhtml+xml'})
+    with urllib.request.urlopen(request,timeout=DIRECT_TIMEOUT_SECONDS) as response:
+        final=response.geturl()
+        if not safe_url(final):raise RuntimeError('Official board redirected outside allowed domains')
+        body=response.read(650_001)
+        if len(body)>650_000:raise RuntimeError('Official board response too large')
+        content_type=response.headers.get('Content-Type','').lower()
+        if 'html' not in content_type:raise RuntimeError('Official board did not return HTML')
+    # Try UTF-8, then Korean legacy encodings where necessary.
+    charset_match=re.search(r'charset\s*=\s*[\"\']?([\w-]+)',content_type)
+    charset=charset_match.group(1) if charset_match else 'utf-8'
+    try:document=body.decode(charset)
+    except (LookupError,UnicodeDecodeError):
+        try:document=body.decode('utf-8')
+        except UnicodeDecodeError:document=body.decode('cp949',errors='replace')
+    parser=_OfficialBoardParser();parser.feed(document)
+    discovered=[];date_rows=0;linked=0
+    for row in parser.rows:
+        cells=row['cells']
+        if not cells:continue
+        dates=[parse_date(cell) for cell in cells if re.fullmatch(r'\s*20\d{2}[./-]\d{1,2}[./-]\d{1,2}\.?\s*',cell)]
+        dates=[d for d in dates if d and start<=d<=end]
+        if not dates:continue
+        date_rows+=1
+        article=None
+        for href,title in row['anchors']:
+            # Reject JS links, navigation anchors and fragment-only links.
+            if not title or not href or href.strip().startswith(('#','javascript:', 'void(')):continue
+            absolute=urllib.parse.urljoin(board_url,html.unescape(href))
+            url=safe_url(absolute)
+            if not url or canonical(url)==canonical(board_url):continue
+            # The URL must be an actual specific official item, not a generic list.
+            parsed=urllib.parse.urlsplit(url)
+            params=urllib.parse.parse_qs(parsed.query)
+            specific=any(key.lower() in ('nttid','seq','idx','articleid','contentid','sn') for key in params)
+            specific=specific or any(x in parsed.path.lower() for x in ('selectnttdetail','selectnttinfo','view','detail'))
+            if not specific:continue
+            article=(title,url);break
+        if not article:continue
+        title,url=article
+        if not preliminary_candidate({'title':title}):continue
+        linked+=1
+        # Confirm the actual article URL is accessible (not the board list).
+        if not verify_official_link(url):continue
+        date=dates[0]
+        excerpt=clean(' '.join(cells))[:1300]
+        discovered.append(dict(id=hashlib.sha256(canonical(url).encode()).hexdigest(),
+            title=title,date=date,url=url,source=source,excerpt=excerpt))
+    print(f'TAX_DIRECT {source}: dated_rows={date_rows}, candidate_links={linked}, verified={len(discovered)}',flush=True)
+    return discovered
+
+def collect_direct_boards(start,end):
+    """Direct-source first; errors remain distinct from genuinely empty boards."""
+    results=[]; reachable=0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(DIRECT_BOARDS)) as pool:
+        jobs=[(name,pool.submit(_board_rows,name,url,start,end)) for name,url in DIRECT_BOARDS]
+        for name,job in jobs:
+            try:
+                results.extend(job.result());reachable+=1
+            except Exception as exc:
+                print(f'TAX_DIRECT_WARNING {name}: {type(exc).__name__}: {str(exc)[:140]}',flush=True)
+    print(f'TAX_DIRECT_SUMMARY: boards_reachable={reachable}/{len(DIRECT_BOARDS)}, '
+          f'verified_rows={len(results)}',flush=True)
+    return results,reachable
+
 def get_existing():
     fp=ROOT/'tax_seen.json'
     if not fp.exists(): return set()
@@ -623,7 +727,9 @@ def main():
         print('NO_NEW_WINDOW: nothing due to collect',flush=True);return
     if (ROOT/f'briefings/tax-{today.isoformat()}.html').exists():
         print('ALREADY_PUBLISHED: a tax briefing exists for today',flush=True);return
-    collected=[];successful=0;rss_total=0;rss_dated=0;rss_in_window=0;rss_filtered=0
+    # Direct official bulletin boards are an independent source, not an RSS fallback.
+    direct_rows, direct_ok = collect_direct_boards(start.isoformat(), end.isoformat())
+    collected=list(direct_rows);successful=0;rss_total=0;rss_dated=0;rss_in_window=0;rss_filtered=0
     for label, result in collect_rss_feeds().items():
         if isinstance(result, Exception):
             print(f'RSS_WARNING {label}: {type(result).__name__}: {str(result)[:140]}', flush=True)
@@ -652,9 +758,13 @@ def main():
     if successful == 0:
         print(f'TAX_FALLBACK_RESULT: verified_web_rows={len(web_rows)}, '
               f'search_profiles_ok={search_success}/{len(SEARCH_PROFILES)}', flush=True)
-        if not web_rows:
-            raise RuntimeError('All official RSS feeds failed and fallback search confirmed '
-                               'no dated official material; source outage, no report published')
+        if not web_rows and not direct_rows:
+            # Do not confuse inability to reach any official source with no new announcements.
+            if not direct_ok:
+                raise RuntimeError('SOURCE_OUTAGE: all official RSS and direct boards failed; '
+                                   'official search verified no current item; no report published')
+            print('TAX_SOURCE_EMPTY: direct boards were reachable, but no valid dated '
+                  'article URL was verified; RSS unavailable',flush=True)
     unique={x['id']:x for x in collected}
     seen=get_existing()
     new=[x for k,x in unique.items() if k not in seen]
