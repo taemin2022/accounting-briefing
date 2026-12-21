@@ -25,11 +25,49 @@ API = 'https://api.openai.com/v1/responses'
 CATEGORIES = {'fss': '금융감독원 일일 브리핑', 'ifrs': 'K-IFRS·내부회계 일일 브리핑', 'security': '보안시장 주간 동향'}
 
 
+def most_recent_ifrs_post_date(today):
+    """Look at *published* IFRS entries; tolerate missing/invalid history safely."""
+    posts_path = ROOT / 'posts.json'
+    try:
+        posts = json.loads(posts_path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, json.JSONDecodeError):
+        print('IFRS_WINDOW_WARNING: unable to read posts.json; using default window', flush=True)
+        return None
+    if not isinstance(posts, list):
+        return None
+    dates = []
+    for post in posts:
+        if not isinstance(post, dict) or post.get('category') != 'ifrs':
+            continue
+        try:
+            day = dt.date.fromisoformat(str(post.get('date', '')))
+        except ValueError:
+            continue
+        if day < today:
+            dates.append(day)
+    return max(dates) if dates else None
+
 def time_range(kind, now):
     if kind == 'ifrs':
-        # Publish only prior-calendar-day announcements in each daily briefing.
-        yesterday = (now.date() - dt.timedelta(days=1)).isoformat()
-        return yesterday, yesterday
+        # On Monday include Friday through Sunday. On other days use yesterday.
+        # If a successful report was not published recently, catch up on missed days,
+        # capped at seven days to avoid unbounded, expensive historical searches.
+        today = now.date()
+        end_date = today - dt.timedelta(days=1)
+        baseline_days = 3 if today.weekday() == 0 else 1
+        start_date = today - dt.timedelta(days=baseline_days)
+        last_post = most_recent_ifrs_post_date(today)
+        if last_post is not None:
+            gap_start = last_post + dt.timedelta(days=1)
+            if gap_start < start_date:
+                earliest = end_date - dt.timedelta(days=6)
+                start_date = max(gap_start, earliest)
+        print(f'IFRS_WINDOW: mode={"monday-weekend" if today.weekday() == 0 else "daily"}, '
+              f'last_post={last_post.isoformat() if last_post else "none"}, '
+              f'catchup={start_date.isoformat()}..{end_date.isoformat()}', flush=True)
+        return start_date.isoformat(), end_date.isoformat()
     if kind == 'fss':
         # Keep existing seven-day catch-up until official FSS API is connected.
         yesterday = now.date() - dt.timedelta(days=1)
@@ -56,15 +94,21 @@ def instructions(kind, start, end):
         domain = '국내외 CCTV/IP카메라, VMS/NVR, AI 영상분석, VSaaS, 출입통제, 이미지센서, 입찰/RFP, 규제 및 경쟁사(Axis, Hanwha Vision, Hikvision, Dahua, i-PRO, Genetec, Milestone) 동향을 확인하고 제조사 관점의 시사점을 분석한다.'
     if kind == 'ifrs':
         domain += (
-            ' 보고서 수준: 단순 제목 소개가 아니라 [신규 발표의 핵심 사실]→[기존 기준/제도 대비 무엇이 달라지는지]→'
-            '[적용 대상 및 발표일/시행일 구분]→[기업 재무제표·주석·연결범위·내부회계 통제활동에 미치는 영향]'
-            '→[담당부서가 점검할 증빙/프로세스] 순서로 분석한다. '
-            '수익인식·재고자산·연결결산·IFRS 18 표시/공시·ITGC의 영향을 원문에 직접 근거가 있을 때만 다룬다. '
-            '정확한 기준서 번호, 조항, 유효일, 정량 수치는 원문에서 확인한 경우만 인용하고, '
-            '제도 도입/시행예고/검토안/확정 시행을 구분한다. '
-            '원문이 충분하지 않으면 해당 항목은 확인이 필요하다고 쓰고 일반론을 채우지 않는다. '
-            'summary는 구체적 사실 3~5문장, implication은 업무 영향과 확인할 조치 3~5문장. '
-            '기업과 직접 관련된 자료를 먼저 배치하고 같은 사안은 중복 제거한다. '
+            ' 분석 품질 기준(필수): 원문 발표일과 시행일/적용시점을 명확하게 구분하라. '
+            '최종 개정·시행 중인지, 공개초안·의견조회·행정예고·보도자료인지 상태를 명시하라. '
+            '각 항목 summary는 ①무엇이 공식 발표됐는지 ②변경 전후의 차이가 원문에 명확한 경우 그 차이 '
+            '③시행 시기·대상·경과규정(원문에 있는 경우)을 담은 구체적인 사실 3~5문장으로 작성하라. '
+            'implication은 ①영향받는 기업/부서/프로세스 ②회계정책·재무제표·주석·결산·연결·내부회계 설계/운영평가 '
+            '중 직접 관련되는 부분 ③권장 점검 문서와 증빙(통제기술서, RCM, IPE, 평가조서, 결산체크리스트 등) '
+            '④실제 검토 일정 또는 확인해야 할 결정사항을 3~5문장으로 작성하라. '
+            '내부회계관리제도는 설계/운영, 중간/기말 평가, 변경통제, ITGC와 업무통제, MRC, IPE를 구분하라. '
+            '준거기준이나 법적 의무를 원문이 뒷받침하지 않으면 단정하지 마라. '
+            '회계·감사·내부회계 실무에 구체적 영향을 주지 않는 일반 금융시장·소비자보호·은행 영업 뉴스는 제외하라. '
+            '회계 기준서 해설, IFRS 1118, 재고자산, 수익인식, 종속기업 손상/환입은 실제 새 발표가 있는 경우에만 다뤄라. '
+            '출처에서 확인되지 않은 조문번호, 위반금액, 시행일, 제재 결과, 통제 의무를 만들어내지 마라. '
+            '보도자료의 의견이나 계획을 법령 개정 확정으로 표현하지 마라. '
+            '검증되지 않은 부분은 특정 주장을 새로 만들지 말고 \'원문에서 확인되지 않습니다\'라고 명시하라. '
+            '항목 수보다 근거와 구체성을 우선하라. 동일 사안의 여러 기관 재배포는 원문 기준 한 항목만 수록하라. '
         )
     return (prefix + domain + '\n웹 검색을 사용해 실제 원문 링크를 찾아라. 출처가 없는 문서는 절대 생성하지 마라. 불확실한 내용은 제외하라. '
             '동일 사건 중복 제거. 대상기간에 근거 있는 자료가 없다면 items를 빈 배열로 반환하라. '
@@ -73,7 +117,7 @@ def instructions(kind, start, end):
             '스키마: {"title":"한국어 브리핑 제목","summary":"두 문장 이내 전체 요약",'
             '"items":[{"title":"제목","date":"YYYY-MM-DD","summary":"사실 요약 2~4문장",'
             '"implication":"실무 영향 및 검토 사항","url":"https://공식출처-원문"}]}.'
-            '품질 우선, 상세 자료가 있으면 3~10건, 미확인 자료를 억지로 채우지 않는다. ''반드시 모든 문장을 정중한 보고서 문체(~습니다, ~합니다, ~입니다)로 종결하라. 해라체(~다, ~한다, ~했다, ~필요가 있다)로 끝내지 마라. ''summary와 implication에는 출처 도메인, URL, 마크다운 링크를 삽입하지 마라. 링크는 url 필드에만 넣어라.')
+            '품질 우선, 검증된 자료가 있으면 1~10건으로 정리하고 미확인 자료를 억지로 채우지 않는다. ''반드시 모든 문장을 정중한 보고서 문체(~습니다, ~합니다, ~입니다)로 종결하라. 해라체(~다, ~한다, ~했다, ~필요가 있다)로 끝내지 마라. ''summary와 implication에는 출처 도메인, URL, 마크다운 링크를 삽입하지 마라. 링크는 url 필드에만 넣어라.')
 
 
 def request_ai(kind, start, end, extra_instructions=None):
@@ -136,7 +180,8 @@ IFRS_KASB_BOARD = 'https://www.kasb.or.kr/front/board/comm020List.do'
 IFRS_KASB_DETAIL = 'https://www.kasb.or.kr/front/board/comm020View.do?seq={seq}'
 IFRS_RELEVANCE = re.compile(
     r'회계|감사|재무제표|재무보고|공시|감리|증선위|내부통제|내부회계|K-?IFRS|IASB|IFRS|'
-    r'기업회계기준|질의회신|손상|수익인식|원가|연결|자산|감사인|외부감사|분식', re.I)
+    r'기업회계기준|질의회신|손상차손|수익인식|연결재무제표|회계감사|감사인|외부감사|분식|'
+    r'회계처리|재무정보|재무공시|감사보고서|감사품질|IFRS\s*18|K-?IFRS\s*1118', re.I)
 
 
 def ifrs_fetch(url, tries=2, timeout=9):
@@ -289,7 +334,7 @@ def request_ifrs_with_agency_fallback(start, end):
         return first
     print('IFRS_SEARCH: primary returned 0; running 2 targeted official-agency rescans', flush=True)
     agency_queries = [
-        ('KASB_FSC_FSS', 'site:kasb.or.kr 및 site:fsc.go.kr 및 site:fss.or.kr 에서 회계기준 제개정, 증선위, 내부회계관리제도, 회계감리, 회계처리 위반 제재, 질의회신 관련 전일 공식 자료를 각각 검색하라.'),
+        ('KASB_FSC_FSS', 'site:kasb.or.kr 및 site:fsc.go.kr 및 site:fss.or.kr 에서 회계기준 제개정, 증선위, 내부회계관리제도, 회계감리, 회계처리 위반 제재, 질의회신 관련 조회 기간 내 공식 자료를 각각 검색하라.'),
         ('IFRS_KICPA', 'site:ifrs.org 및 site:kicpa.or.kr 에서 IFRS 개정, IASB 발표, 외부감사 및 내부회계 공식 보도자료를 기관별로 검색하라.'),
     ]
     combined, urls = [], set(first.get('_cited_urls', set()))
@@ -308,8 +353,8 @@ def request_ifrs_with_agency_fallback(start, end):
             uniq.setdefault(key, item)
     print(f'IFRS_SEARCH: total {len(uniq)} unique candidate(s) after targeted rescans', flush=True)
     return {'title': 'K-IFRS·내부회계 일일 브리핑',
-            'summary': ('공식기관별 신규 발표를 분석했습니다.' if uniq else
-                        '공식기관 조회 및 검색에서 검증 가능한 전일 신규 자료를 확인하지 못했습니다.'),
+            'summary': ('공식기관의 신규 발표와 회계·내부회계 실무 영향을 분석했습니다.' if uniq else
+                        '공식기관 조회 및 검색에서 검증 가능한 대상기간 신규 자료를 확인하지 못했습니다.'),
             'items': list(uniq.values()), '_cited_urls': urls}
 
 
@@ -424,7 +469,7 @@ def save(kind, now, start, end, result):
     # Never publish a 'no news' article when we cannot prove coverage was complete.
     if not items:
         if kind == 'ifrs':
-            print('NO_VERIFIED_ITEMS: no verified prior-day announcements; leaving website unchanged. This does not prove no announcements existed.', flush=True)
+            print(f'NO_VERIFIED_ITEMS: no verified IFRS announcements in {start}..{end}; leaving website unchanged. This does not prove no announcements existed.', flush=True)
             return
         raise RuntimeError('SOURCE_UNAVAILABLE: no verified sources in the search window. This is not proof that no press releases were published; no publication.')
     # Do not re-publish previously published original source URLs.
