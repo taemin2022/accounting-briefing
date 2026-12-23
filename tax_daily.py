@@ -312,13 +312,13 @@ def fetch(url, max_bytes=2_000_000):
         time.sleep(attempt)  # 1 then 2 seconds; bounded delay
     raise RuntimeError('RSS retries exhausted')
 
-def collect_rss_feeds():
+def collect_rss_feeds(max_workers=None):
     """Run all RSS network requests in parallel to avoid serial timeouts.
 
     Returns per-feed result in FEEDS insertion order; exceptions are kept as
     values so the caller can log each failed source without dropping others.
     """
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(FEEDS)) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers or len(FEEDS)) as pool:
         pending = {label: pool.submit(rss_rows, label, url)
                    for label, url in FEEDS.items()}
         results = {}
@@ -745,6 +745,33 @@ def main():
     print(f'TAX_RSS_SUMMARY: sources_ok={successful}/{len(FEEDS)}, entries={rss_total}, '
           f'dated_links={rss_dated}, in_window={rss_in_window}, '
           f'promotion_passed={rss_filtered}',flush=True)
+    # A single government-site network outage can coincide with a GitHub Actions
+    # runner's transient connection failure. Re-test once after a cooldown with
+    # bounded (two-at-a-time) requests, avoiding an immediate burst of five feeds.
+    # This does NOT weaken official URL/date checks or fabricate announcements.
+    if successful == 0 and direct_ok == 0:
+        print('TAX_NETWORK_RECOVERY: 0/5 RSS and 0/2 direct boards reachable; '
+              'cooldown=20s then one staggered retry', flush=True)
+        time.sleep(20)
+        retry_results = collect_rss_feeds(max_workers=2)
+        for label, result in retry_results.items():
+            if isinstance(result, Exception):
+                print(f'TAX_NETWORK_RETRY_FAILED {label}: '
+                      f'{type(result).__name__}: {str(result)[:120]}', flush=True)
+                continue
+            n, rows = result
+            successful += 1
+            dated = [x for x in rows if start.isoformat() <= x['date'] <= end.isoformat()]
+            selected = [x for x in dated if preliminary_candidate(x)]
+            rss_total += n
+            rss_dated += len(rows)
+            rss_in_window += len(dated)
+            rss_filtered += len(selected)
+            collected += selected
+            print(f'TAX_NETWORK_RECOVERED {label}: entries={n}, '
+                  f'in_window={len(dated)}, relevant_candidates={len(selected)}', flush=True)
+        print(f'TAX_NETWORK_RECOVERY_RESULT: rss_recovered={successful}/{len(FEEDS)}',
+              flush=True)
     if successful == 0:
         print('TAX_FALLBACK: all RSS feeds failed after retries; starting independent '
               'official web search and source/date verification', flush=True)
